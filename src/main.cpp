@@ -7,15 +7,16 @@
 
 using namespace batchd;
 
-static const char* VERSION = "1.1.0";
+static const char* VERSION = "1.2.0";
 
 static void usage() {
     printf("batchd %s - continuous batching for llm inference\n", VERSION);
     printf("usage:\n");
     printf("  batchd demo [--max-batch-tokens N] [--max-blocks N]\n");
+    printf("              [--no-decode-priority]\n");
     printf("  batchd bench [--seqs N] [--prompt N] [--max-tokens N]\n");
     printf("               [--max-batch-tokens N] [--max-blocks N] [--seed N]\n");
-    printf("               [--shared-prefix N]\n");
+    printf("               [--shared-prefix N] [--no-decode-priority]\n");
     printf("  batchd verify\n");
     printf("  batchd --version\n");
 }
@@ -25,6 +26,19 @@ static int flag_val(int argc, char** argv, const char* name, int dflt) {
         if (std::strcmp(argv[i], name) == 0) return std::atoi(argv[i + 1]);
     }
     return dflt;
+}
+
+static bool flag_set(int argc, char** argv, const char* name) {
+    for (int i = 0; i < argc; i++) {
+        if (std::strcmp(argv[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static const Sequence* find_seq(const Scheduler& sch, uint64_t id) {
+    for (const auto& s : sch.sequences())
+        if (s.id == id) return &s;
+    return nullptr;
 }
 
 static void print_metrics(const Scheduler& sch) {
@@ -46,6 +60,7 @@ static int demo(int argc, char** argv) {
     Config cfg;
     cfg.max_batch_tokens = flag_val(argc, argv, "--max-batch-tokens", 64);
     cfg.max_blocks = flag_val(argc, argv, "--max-blocks", 32);
+    cfg.decode_priority = !flag_set(argc, argv, "--no-decode-priority");
     cfg.max_seqs = 4;
     cfg.block_size = 16;
     Scheduler sch(cfg);
@@ -84,6 +99,7 @@ static int bench(int argc, char** argv) {
     cfg.max_batch_tokens = flag_val(argc, argv, "--max-batch-tokens", 512);
     cfg.max_blocks = flag_val(argc, argv, "--max-blocks", 1024);
     cfg.default_max_tokens = flag_val(argc, argv, "--max-tokens", 32);
+    cfg.decode_priority = !flag_set(argc, argv, "--no-decode-priority");
     cfg.max_seqs = 32;
     cfg.block_size = 16;
     Scheduler sch(cfg);
@@ -149,6 +165,28 @@ static int verify() {
         if (psch.metrics().prefix_tokens_saved != 32) ok = false;
         if (psch.metrics().prefill_tokens != 96) ok = false;
         if (psch.used_blocks() != 0) ok = false;
+    }
+    // decode priority workload: a short decoding seq and a 200-token
+    // prefill under a 16-token budget. decode runs first, so the short
+    // seq finishes on step 7; with the flag off it stalls to step 18.
+    {
+        Config dcfg;
+        dcfg.max_batch_tokens = 16;
+        Scheduler dsch(dcfg);
+        uint64_t da = dsch.submit(4, 8);
+        dsch.submit(200, 4);
+        dsch.run();
+        if (!dsch.finished()) ok = false;
+        if (find_seq(dsch, da)->finish_step != 7) ok = false;
+        Config ncfg;
+        ncfg.max_batch_tokens = 16;
+        ncfg.decode_priority = false;
+        Scheduler nsch(ncfg);
+        uint64_t na = nsch.submit(4, 8);
+        nsch.submit(200, 4);
+        nsch.run();
+        if (!nsch.finished()) ok = false;
+        if (find_seq(nsch, na)->finish_step != 18) ok = false;
     }
     printf("verify: %s (%d steps, %d preemptions)\n", ok ? "ok" : "FAILED",
            sch.step_count(), sch.metrics().preemptions);
