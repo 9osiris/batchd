@@ -361,6 +361,45 @@ int main() {
         check(sch.used_blocks() == 0, "blocks freed after preemption run");
     }
 
+    // decode priority: a decoding seq keeps its one-token-per-step
+    // cadence while a long prefill runs, instead of stalling until
+    // the prefill finishes. budget 16, A prompts 4 and decodes 8,
+    // B prompts 200.
+    {
+        Config cfg;
+        cfg.max_batch_tokens = 16;
+        Scheduler sch(cfg);
+        uint64_t a = sch.submit(4, 8);
+        uint64_t b = sch.submit(200, 4);
+        sch.run();
+        check(find(sch, a)->finish_step == 7,
+              "decode priority short seq finishes on step 7");
+        check(find(sch, b)->finish_step == 16,
+              "decode priority long seq finishes on step 16");
+        check(sch.metrics().mean_tpot == 1,
+              "decode priority tpot stays 1 step per token");
+    }
+
+    // decode priority off is the old order: prefill eats the whole
+    // budget first, so the decoding seq stalls until the long
+    // prefill is done.
+    {
+        Config cfg;
+        cfg.max_batch_tokens = 16;
+        cfg.decode_priority = false;
+        Scheduler sch(cfg);
+        uint64_t a = sch.submit(4, 8);
+        uint64_t b = sch.submit(200, 4);
+        sch.run();
+        check(find(sch, a)->finish_step == 18,
+              "no decode priority short seq stalls to step 18");
+        check(find(sch, b)->finish_step == 15,
+              "no decode priority long seq finishes on step 15");
+    }
+
+    // decode priority is on by default
+    check(Config().decode_priority, "decode priority defaults on");
+
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }
