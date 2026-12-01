@@ -12,6 +12,8 @@ struct Config {
     int block_size = 16;         // tokens per kv block
     int max_blocks = 256;        // total kv blocks, the memory ceiling
     bool chunked_prefill = true; // split long prefills across steps
+    bool decode_priority = true; // decode runs before prefill each step,
+                                 // so a big prefill chunk cant starve decode
     int default_max_tokens = 32; // generated tokens per sequence
 };
 
@@ -118,6 +120,13 @@ private:
     void release_prefix(Sequence& s);
     void free_seq(Sequence& s);
     void finish_seq(Sequence& s);
+    // one decode step for every running sequence that already
+    // prefilled, one token each, against the shared budget.
+    void decode_pass(int& budget, int& step_tokens);
+    // one prefill step in submit order, chunked to what budget is
+    // left. a sequence that finishes prefill emits its first token
+    // right away.
+    void prefill_pass(int& budget, int& step_tokens);
     // preempt the youngest running sequence other than except.
     // returns false when there is nothing to preempt.
     bool preempt_youngest(Sequence* except);
