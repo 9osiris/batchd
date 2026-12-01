@@ -140,20 +140,35 @@ bool Scheduler::preempt_youngest(Sequence* except) {
     return true;
 }
 
-void Scheduler::step() {
-    int budget = cfg_.max_batch_tokens;
-    int step_tokens = 0;
-
-    // admit waiting sequences while there is room in the batch.
+void Scheduler::decode_pass(int& budget, int& step_tokens) {
+    // decode pass, one token per running sequence that already
+    // prefilled. sequences that just finished prefill this step
+    // already got their first token, they sit this one out.
     for (auto& s : seqs_) {
-        if (s.done || s.running) continue;
-        if (running_count() >= cfg_.max_seqs) break;
-        s.running = true;
-        // a cached prefix means the prompt is already partly computed
-        try_attach(s);
+        if (!s.running || s.done) continue;
+        if (s.prefilled < s.prompt_len) continue;
+        if (s.generated == 0) continue;  // first token comes from
+        // prefill, free when the whole prompt was cached
+        if (s.first_token_step == step_) continue;
+        if (budget < 1) break;
+        int need =
+            blocks_for(s.prefilled + s.generated + 1) - s.blocks - s.shared_blocks;
+        while (need > 0 && used_blocks_ + need > cfg_.max_blocks) {
+            if (!preempt_youngest(&s)) break;
+        }
+        if (used_blocks_ + need > cfg_.max_blocks) continue;
+        used_blocks_ += need;
+        s.blocks += need;
+        uint32_t tok = next_token(s.id, s.generated);
+        s.generated++;
+        budget -= 1;
+        step_tokens += 1;
+        decode_tokens_ += 1;
+        if (is_eos(tok) || s.generated >= s.max_tokens) finish_seq(s);
     }
-    if (running_count() > peak_running_) peak_running_ = running_count();
+}
 
+void Scheduler::prefill_pass(int& budget, int& step_tokens) {
     // prefill pass, in submit order. a sequence that finishes prefill
     // this step emits its first token right away.
     for (auto& s : seqs_) {
@@ -201,29 +216,31 @@ void Scheduler::step() {
             if (is_eos(tok) || s.generated >= s.max_tokens) finish_seq(s);
         }
     }
+}
 
-    // decode pass, one token per running sequence that already
-    // prefilled. sequences that just finished prefill this step
-    // already got their first token, they sit this one out.
+void Scheduler::step() {
+    int budget = cfg_.max_batch_tokens;
+    int step_tokens = 0;
+
+    // admit waiting sequences while there is room in the batch.
     for (auto& s : seqs_) {
-        if (!s.running || s.done) continue;
-        if (s.prefilled < s.prompt_len) continue;
-        if (s.first_token_step == step_) continue;
-        if (budget < 1) break;
-        int need =
-            blocks_for(s.prefilled + s.generated + 1) - s.blocks - s.shared_blocks;
-        while (need > 0 && used_blocks_ + need > cfg_.max_blocks) {
-            if (!preempt_youngest(&s)) break;
-        }
-        if (used_blocks_ + need > cfg_.max_blocks) continue;
-        used_blocks_ += need;
-        s.blocks += need;
-        uint32_t tok = next_token(s.id, s.generated);
-        s.generated++;
-        budget -= 1;
-        step_tokens += 1;
-        decode_tokens_ += 1;
-        if (is_eos(tok) || s.generated >= s.max_tokens) finish_seq(s);
+        if (s.done || s.running) continue;
+        if (running_count() >= cfg_.max_seqs) break;
+        s.running = true;
+        // a cached prefix means the prompt is already partly computed
+        try_attach(s);
+    }
+    if (running_count() > peak_running_) peak_running_ = running_count();
+
+    // decode first when decode priority is on, so a big prefill chunk
+    // cant eat the whole step budget and starve decode. prefill first
+    // is the old order, kept behind the flag for comparison.
+    if (cfg_.decode_priority) {
+        decode_pass(budget, step_tokens);
+        prefill_pass(budget, step_tokens);
+    } else {
+        prefill_pass(budget, step_tokens);
+        decode_pass(budget, step_tokens);
     }
 
     last_step_tokens_ = step_tokens;
